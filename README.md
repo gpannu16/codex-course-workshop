@@ -27,6 +27,13 @@ RabbitMQ worker, OpenTelemetry + Jaeger, Docker Compose (infra in Docker, apps o
 - `codex-logs/` — complete raw transcripts of every Codex session.
 - Everything else — the app at that stage (`server/`, `web/`, `worker/` from part 6).
 
+## Data access
+
+The recommendation is to keep parameterized PostgreSQL queries and explicit SQL migrations.
+Replacing them with an ORM solely for injection safety would not address a gap in the current
+approach. See the [data access decision](docs/adr/0001-parameterized-sql.md) for the evidence and
+guardrails.
+
 ## Running a part
 
 ```bash
