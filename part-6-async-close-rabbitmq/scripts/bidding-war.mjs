@@ -109,6 +109,22 @@ async function waitForAuctionSnapshot(page, snapshot, label) {
   log(`${label}: ${snapshot.currentBidder} at ${priceText}, ${snapshot.bidCount} bid(s)`);
 }
 
+async function waitForPublishedClosure(auctionId) {
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    const result = await pool.query(
+      `SELECT c.final_bid_cents, c.winning_bidder_user_id, c.bid_count, o.published_at
+       FROM auction_closures c
+       LEFT JOIN outbox_events o ON o.aggregate_id = c.auction_id AND o.event_type = 'auction.closed'
+       WHERE c.auction_id = $1`,
+      [auctionId],
+    );
+    if (result.rows[0]?.published_at) return result.rows[0];
+    await delay(250);
+  }
+  throw new Error(`Auction ${auctionId} did not get a recorded closure and published outbox event.`);
+}
+
 async function assertOtherWindowsUpdated(pages, biddingPage, snapshot, label) {
   const otherPages = pages.filter((page) => page !== biddingPage);
   await Promise.all(otherPages.map((page) => waitForAuctionSnapshot(page, snapshot, label)));
@@ -228,6 +244,38 @@ async function main() {
   const closedBidCount = await pool.query('SELECT count(*)::integer AS bid_count FROM bids WHERE auction_id = $1', [auctionId]);
   assert.equal(closedBidCount.rows[0].bid_count, 6, 'a late bid must not change the closed auction');
   log('All four Edge windows show the closed auction and no bid form; the API rejects late bids.');
+
+  const closure = await waitForPublishedClosure(auctionId);
+  const expectedWinner = await pool.query(
+    `SELECT bidder_user_id, amount_cents FROM bids
+     WHERE auction_id = $1 ORDER BY amount_cents DESC, id DESC LIMIT 1`,
+    [auctionId],
+  );
+  assert.equal(closure.final_bid_cents, expectedWinner.rows[0].amount_cents, 'the closure should record the highest accepted bid');
+  assert.equal(closure.winning_bidder_user_id, expectedWinner.rows[0].bidder_user_id, 'the closure should record that bid’s bidder');
+  assert.equal(closure.bid_count, 6, 'the closure should record all six accepted bids');
+  log(`Recorded auction outcome: $${(closure.final_bid_cents / 100).toFixed(2)}, winner ${closure.winning_bidder_user_id}, ${closure.bid_count} bids; outbox event published.`);
+
+  const winnerIndex = bidders.findIndex((user) => user.id === closure.winning_bidder_user_id);
+  assert.ok(winnerIndex >= 0, 'the recorded winner must be one of the bidding users');
+  const winnerPage = bidderPages[winnerIndex];
+  const winnerName = bidders[winnerIndex].displayName;
+  await Promise.all([
+    sellerPage.getByRole('dialog').waitFor({ state: 'visible', timeout: 15_000 }),
+    winnerPage.getByRole('dialog').waitFor({ state: 'visible', timeout: 15_000 }),
+  ]);
+  await Promise.all([
+    sellerPage.getByRole('dialog').getByText(title).waitFor({ state: 'visible' }),
+    winnerPage.getByRole('dialog').getByText(title).waitFor({ state: 'visible' }),
+    sellerPage.getByRole('dialog').getByText(`${winnerName} won this auction.`).waitFor({ state: 'visible' }),
+    winnerPage.getByRole('dialog').getByText('You won this auction.').waitFor({ state: 'visible' }),
+  ]);
+  assert.match(await sellerPage.getByRole('dialog').innerText(), /\$105\.00/, 'seller modal should show the final amount');
+  assert.match(await winnerPage.getByRole('dialog').innerText(), /\$105\.00/, 'winner modal should show the final amount');
+  for (const [index, page] of bidderPages.entries()) {
+    if (index !== winnerIndex) assert.equal(await page.getByRole('dialog').count(), 0, 'only the winning bidder should receive a result modal');
+  }
+  log(`Seller received the auction-closed modal; ${winnerName} received the congratulations modal. Other bidders received no result modal.`);
 
 }
 
