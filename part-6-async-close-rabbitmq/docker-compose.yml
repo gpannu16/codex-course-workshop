@@ -1,0 +1,37 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: auction
+      POSTGRES_PASSWORD: auction
+      POSTGRES_DB: postgres
+    ports:
+      - "127.0.0.1:55436:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U auction -d postgres"]
+      interval: 2s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - part_6_postgres_data:/var/lib/postgresql/data
+
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    user: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: auction
+      RABBITMQ_DEFAULT_PASS: auction
+    ports:
+      - "127.0.0.1:56727:5672"
+      - "127.0.0.1:15677:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 2s
+      timeout: 5s
+      retries: 20
+    volumes:
+      - part_6_rabbitmq_data:/var/lib/rabbitmq
+
+volumes:
+  part_6_postgres_data:
+  part_6_rabbitmq_data:
