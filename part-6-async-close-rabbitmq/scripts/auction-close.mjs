@@ -4,6 +4,7 @@ import { chromium } from 'playwright';
 import pg from 'pg';
 
 const baseUrl = process.env.AUCTION_CLOSE_BASE_URL ?? 'http://localhost:5106';
+const notificationBaseUrl = process.env.NOTIFICATION_BASE_URL ?? 'http://localhost:3206';
 const databaseUrl = process.env.DATABASE_URL ?? 'postgres://auction:auction@localhost:55436/auction_part_6';
 const edgePath = process.env.EDGE_PATH ?? 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
 const pool = new pg.Pool({ connectionString: databaseUrl, connectionTimeoutMillis: 1500 });
@@ -85,7 +86,7 @@ async function dismissNotice(page) {
 
 async function main() {
   await waitFor(`${baseUrl}/api/health`, 'Fastify API');
-  await waitFor('http://localhost:3206/health', 'Notification worker');
+  await waitFor(`${notificationBaseUrl}/health`, 'Notification worker');
   const usersResponse = await fetch(`${baseUrl}/api/users`);
   const { users } = await usersResponse.json();
   const seller = users.find((user) => user.id === 1);

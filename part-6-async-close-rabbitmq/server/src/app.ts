@@ -1,11 +1,12 @@
 import Fastify from 'fastify';
 import { randomUUID } from 'node:crypto';
-import pg, { type PoolClient } from 'pg';
+import { and, count, desc, eq, max, type SQL } from 'drizzle-orm';
+import { alias } from 'drizzle-orm/pg-core';
 import { z } from 'zod';
 
+import { createDatabase, type DatabaseSession } from './db.js';
+import { auctions, bids, users } from './schema.js';
 import { RabbitAuctionEventPublisher, type AuctionEventPublisher } from './auction-events.js';
-
-const connectionString = process.env.DATABASE_URL ?? 'postgres://auction:auction@localhost:55436/auction_part_6';
 
 const priceSchema = z.number().finite().positive().max(21_474_836.47)
   .refine((value) => Number.isInteger(value * 100), 'Use a price in USD with no more than two decimal places');
@@ -31,76 +32,153 @@ const createBidSchema = z.object({
   expectedBidCount: z.number().int().nonnegative(),
 });
 
-type AuctionRow = {
+export type AuctionRow = {
   id: number;
-  seller_name: string;
-  seller_user_id: number | null;
+  sellerName: string;
+  sellerUserId: number | null;
   title: string;
   category: string;
   location: string;
   condition: string;
   description: string;
-  starting_price_cents: number;
-  created_at: Date;
-  ends_at: Date;
-  current_bid_cents: number;
-  current_bidder: string | null;
-  current_bidder_id: number | null;
-  bid_count: number;
-  is_ended: boolean;
+  startingPriceCents: number;
+  createdAt: Date;
+  endsAt: Date;
+  currentBidCents: number;
+  currentBidder: string | null;
+  currentBidderId: number | null;
+  bidCount: number;
+  isEnded: boolean;
 };
 
-type BidHistoryRow = {
+export type BidHistoryRow = {
   id: number;
-  bidder_name: string;
-  amount_cents: number;
-  created_at: Date;
+  bidderName: string;
+  amountCents: number;
+  createdAt: Date;
 };
 
-const auctionSelect = `
-  SELECT a.id, COALESCE(seller.display_name, a.seller_name) AS seller_name,
-         a.seller_user_id, a.title, a.category, a.condition, a.description,
-         a.location, a.starting_price_cents, a.created_at, a.ends_at,
-         COALESCE(latest.amount_cents, a.starting_price_cents)::integer AS current_bid_cents,
-         latest.bidder_name AS current_bidder,
-         latest.bidder_user_id AS current_bidder_id,
-         (SELECT count(*)::integer FROM bids b WHERE b.auction_id = a.id) AS bid_count,
-         a.ends_at <= now() AS is_ended
-  FROM auctions a
-  LEFT JOIN users seller ON seller.id = a.seller_user_id
-  LEFT JOIN LATERAL (
-    SELECT b.bidder_user_id, COALESCE(u.display_name, b.bidder_name) AS bidder_name, b.amount_cents
-    FROM bids b LEFT JOIN users u ON u.id = b.bidder_user_id
-    WHERE b.auction_id = a.id
-    ORDER BY b.amount_cents DESC, b.id DESC LIMIT 1
-  ) latest ON true`;
+async function loadAuctionRows(database: DatabaseSession, filter?: SQL<unknown>): Promise<AuctionRow[]> {
+  const seller = alias(users, 'seller');
+  const bidder = alias(users, 'latest_bidder');
+  const latestBids = database.selectDistinctOn([bids.auctionId], {
+    auctionId: bids.auctionId,
+    amountCents: bids.amountCents,
+    bidderName: bids.bidderName,
+    bidderUserId: bids.bidderUserId,
+    displayName: bidder.displayName,
+  })
+    .from(bids)
+    .leftJoin(bidder, eq(bidder.id, bids.bidderUserId))
+    .orderBy(bids.auctionId, desc(bids.amountCents), desc(bids.id))
+    .as('latest_bids');
+  const bidCounts = database.select({ auctionId: bids.auctionId, bidCount: count().as('bid_count') })
+    .from(bids)
+    .groupBy(bids.auctionId)
+    .as('bid_counts');
 
-export function serializeAuction(row: AuctionRow, bidHistory?: BidHistoryRow[]) {
-  return {
+  const rows = await database.select({
+    id: auctions.id,
+    sellerName: auctions.sellerName,
+    sellerDisplayName: seller.displayName,
+    sellerUserId: auctions.sellerUserId,
+    title: auctions.title,
+    category: auctions.category,
+    location: auctions.location,
+    condition: auctions.condition,
+    description: auctions.description,
+    startingPriceCents: auctions.startingPriceCents,
+    createdAt: auctions.createdAt,
+    endsAt: auctions.endsAt,
+    latestBidCents: latestBids.amountCents,
+    latestBidderName: latestBids.bidderName,
+    latestBidderDisplayName: latestBids.displayName,
+    latestBidderId: latestBids.bidderUserId,
+    bidCount: bidCounts.bidCount,
+  })
+    .from(auctions)
+    .leftJoin(seller, eq(seller.id, auctions.sellerUserId))
+    .leftJoin(latestBids, eq(latestBids.auctionId, auctions.id))
+    .leftJoin(bidCounts, eq(bidCounts.auctionId, auctions.id))
+    .where(filter)
+    .orderBy(desc(auctions.createdAt), desc(auctions.id));
+
+  const now = new Date();
+  return rows.map((row) => ({
     id: row.id,
-    slug: `posted-${row.id}`,
-    sellerName: row.seller_name,
-    sellerUserId: row.seller_user_id,
+    sellerName: row.sellerDisplayName ?? row.sellerName,
+    sellerUserId: row.sellerUserId,
     title: row.title,
     category: row.category,
     location: row.location,
     condition: row.condition,
     description: row.description,
-    startingPriceCents: row.starting_price_cents,
-    createdAt: row.created_at.toISOString(),
-    endsAt: row.ends_at.toISOString(),
-    currentBidCents: row.current_bid_cents,
-    currentBidder: row.current_bidder,
-    currentBidderId: row.current_bidder_id,
-    minimumBidCents: row.current_bid_cents + (row.bid_count > 0 ? 100 : 0),
-    bidCount: row.bid_count,
-    isEnded: row.is_ended,
+    startingPriceCents: row.startingPriceCents,
+    createdAt: row.createdAt,
+    endsAt: row.endsAt,
+    currentBidCents: row.latestBidCents ?? row.startingPriceCents,
+    currentBidder: row.latestBidderDisplayName ?? row.latestBidderName,
+    currentBidderId: row.latestBidderId,
+    bidCount: row.bidCount ?? 0,
+    isEnded: row.endsAt <= now,
+  }));
+}
+
+export async function loadAuction(database: DatabaseSession, id: number): Promise<AuctionRow | undefined> {
+  const rows = await loadAuctionRows(database, eq(auctions.id, id));
+  return rows[0];
+}
+
+export async function loadBidHistory(database: DatabaseSession, auctionId: number): Promise<BidHistoryRow[]> {
+  const bidder = alias(users, 'bidder');
+  const rows = await database.select({
+    id: bids.id,
+    bidderName: bids.bidderName,
+    bidderDisplayName: bidder.displayName,
+    amountCents: bids.amountCents,
+    createdAt: bids.createdAt,
+  })
+    .from(bids)
+    .leftJoin(bidder, eq(bidder.id, bids.bidderUserId))
+    .where(eq(bids.auctionId, auctionId))
+    .orderBy(desc(bids.createdAt), desc(bids.id));
+
+  return rows.map((row) => ({
+    id: row.id,
+    bidderName: row.bidderDisplayName ?? row.bidderName,
+    amountCents: row.amountCents,
+    createdAt: row.createdAt,
+  }));
+}
+
+export type AuctionDetailSnapshot = ReturnType<typeof serializeAuction>;
+
+export function serializeAuction(row: AuctionRow, bidHistory?: BidHistoryRow[]) {
+  return {
+    id: row.id,
+    slug: `posted-${row.id}`,
+    sellerName: row.sellerName,
+    sellerUserId: row.sellerUserId,
+    title: row.title,
+    category: row.category,
+    location: row.location,
+    condition: row.condition,
+    description: row.description,
+    startingPriceCents: row.startingPriceCents,
+    createdAt: row.createdAt.toISOString(),
+    endsAt: row.endsAt.toISOString(),
+    currentBidCents: row.currentBidCents,
+    currentBidder: row.currentBidder,
+    currentBidderId: row.currentBidderId,
+    minimumBidCents: row.currentBidCents + (row.bidCount > 0 ? 100 : 0),
+    bidCount: row.bidCount,
+    isEnded: row.isEnded,
     ...(bidHistory ? {
       bidHistory: bidHistory.map((bid) => ({
         id: bid.id,
-        bidderName: bid.bidder_name,
-        amountCents: bid.amount_cents,
-        createdAt: bid.created_at.toISOString(),
+        bidderName: bid.bidderName,
+        amountCents: bid.amountCents,
+        createdAt: bid.createdAt.toISOString(),
       })),
     } : {}),
   };
@@ -113,29 +191,9 @@ export function auctionIdFromSlug(slug: string): number | null {
   return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
-export async function loadAuction(client: Pick<PoolClient, 'query'>, id: number) {
-  const result = await client.query<AuctionRow>(`${auctionSelect} WHERE a.id = $1`, [id]);
-  return result.rows[0];
-}
-
-export async function loadBidHistory(client: Pick<PoolClient, 'query'>, auctionId: number) {
-  const result = await client.query<BidHistoryRow>(
-    `SELECT b.id, COALESCE(u.display_name, b.bidder_name) AS bidder_name,
-            b.amount_cents, b.created_at
-     FROM bids b
-     LEFT JOIN users u ON u.id = b.bidder_user_id
-     WHERE b.auction_id = $1
-     ORDER BY b.created_at DESC, b.id DESC`,
-    [auctionId],
-  );
-  return result.rows;
-}
-
-export type AuctionDetailSnapshot = ReturnType<typeof serializeAuction>;
-
 export function buildApp(options: { eventPublisher?: AuctionEventPublisher } = {}) {
   const app = Fastify({ logger: true, requestIdHeader: 'x-request-id' });
-  const pool = new pg.Pool({ connectionString, connectionTimeoutMillis: 1000 });
+  const { db, pool } = createDatabase();
   const eventPublisher = options.eventPublisher ?? new RabbitAuctionEventPublisher();
 
   app.addHook('onRequest', async (request, reply) => {
@@ -144,7 +202,7 @@ export function buildApp(options: { eventPublisher?: AuctionEventPublisher } = {
 
   app.get('/api/health', async (request, reply) => {
     try {
-      await pool.query('SELECT 1');
+      await db.select({ id: users.id }).from(users).limit(1);
       return { ok: true, db: 'ok', requestId: request.id };
     } catch (error) {
       request.log.error({ err: error }, 'database health check failed');
@@ -154,10 +212,10 @@ export function buildApp(options: { eventPublisher?: AuctionEventPublisher } = {
 
   app.get('/api/users', async (request, reply) => {
     try {
-      const result = await pool.query<{ id: number; display_name: string }>(
-        'SELECT id, display_name FROM users ORDER BY id',
-      );
-      return { users: result.rows.map((user) => ({ id: user.id, displayName: user.display_name })) };
+      const result = await db.select({ id: users.id, displayName: users.displayName })
+        .from(users)
+        .orderBy(users.id);
+      return { users: result };
     } catch (error) {
       request.log.error({ err: error }, 'demo users list failed');
       return reply.code(503).send({ error: 'Demo users are temporarily unavailable.' });
@@ -166,8 +224,8 @@ export function buildApp(options: { eventPublisher?: AuctionEventPublisher } = {
 
   app.get('/api/auctions', async (request, reply) => {
     try {
-      const result = await pool.query<AuctionRow>(`${auctionSelect} ORDER BY a.created_at DESC, a.id DESC`);
-      return { auctions: result.rows.map((row) => serializeAuction(row)) };
+      const rows = await loadAuctionRows(db);
+      return { auctions: rows.map((row) => serializeAuction(row)) };
     } catch (error) {
       request.log.error({ err: error }, 'auction list failed');
       return reply.code(503).send({ error: 'Auctions are temporarily unavailable.' });
@@ -179,10 +237,10 @@ export function buildApp(options: { eventPublisher?: AuctionEventPublisher } = {
     if (id === null) return reply.code(404).send({ error: 'Auction not found.' });
 
     try {
-      const result = await pool.query<AuctionRow>(`${auctionSelect} WHERE a.id = $1`, [id]);
-      if (!result.rowCount) return reply.code(404).send({ error: 'Auction not found.' });
-      const bidHistory = await loadBidHistory(pool, id);
-      return { auction: serializeAuction(result.rows[0]!, bidHistory) };
+      const auction = await loadAuction(db, id);
+      if (!auction) return reply.code(404).send({ error: 'Auction not found.' });
+      const bidHistory = await loadBidHistory(db, id);
+      return { auction: serializeAuction(auction, bidHistory) };
     } catch (error) {
       request.log.error({ err: error }, 'auction detail failed');
       return reply.code(503).send({ error: 'Auction is temporarily unavailable.' });
@@ -197,18 +255,28 @@ export function buildApp(options: { eventPublisher?: AuctionEventPublisher } = {
 
     const auction = parsed.data;
     try {
-      const owner = await pool.query<{ display_name: string }>('SELECT display_name FROM users WHERE id = $1', [auction.sellerId]);
-      if (!owner.rowCount) return reply.code(400).send({ error: 'Choose one of the available demo users.' });
-      const result = await pool.query<{ id: number }>(
-        `INSERT INTO auctions
-          (seller_name, seller_user_id, title, category, location, condition, description, starting_price_cents, ends_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::timestamptz)
-         RETURNING id`,
-        [owner.rows[0]!.display_name, auction.sellerId, auction.title, auction.category, auction.location,
-          auction.condition, auction.description, Math.round(auction.startingPrice * 100), auction.endsAt],
-      );
-      const created = await pool.query<AuctionRow>(`${auctionSelect} WHERE a.id = $1`, [result.rows[0]!.id]);
-      return reply.code(201).send({ auction: serializeAuction(created.rows[0]!) });
+      const [owner] = await db.select({ displayName: users.displayName })
+        .from(users)
+        .where(eq(users.id, auction.sellerId))
+        .limit(1);
+      if (!owner) return reply.code(400).send({ error: 'Choose one of the available demo users.' });
+
+      const [createdId] = await db.insert(auctions).values({
+        sellerName: owner.displayName,
+        sellerUserId: auction.sellerId,
+        title: auction.title,
+        category: auction.category,
+        location: auction.location,
+        condition: auction.condition,
+        description: auction.description,
+        startingPriceCents: Math.round(auction.startingPrice * 100),
+        endsAt: new Date(auction.endsAt),
+      }).returning({ id: auctions.id });
+      if (!createdId) throw new Error('Auction insert returned no ID.');
+
+      const created = await loadAuction(db, createdId.id);
+      if (!created) throw new Error('Created auction could not be loaded.');
+      return reply.code(201).send({ auction: serializeAuction(created) });
     } catch (error) {
       request.log.error({ err: error }, 'auction creation failed');
       return reply.code(503).send({ error: 'Could not save the listing. Please try again.' });
@@ -225,83 +293,84 @@ export function buildApp(options: { eventPublisher?: AuctionEventPublisher } = {
 
     const bid = parsed.data;
     const amountCents = Math.round(bid.bidAmount * 100);
-    const client = await pool.connect();
     try {
-      await client.query('BEGIN');
-      const auctionResult = await client.query<{
-        seller_name: string;
-        seller_user_id: number | null;
-        starting_price_cents: number;
-        ends_at: Date;
-      }>('SELECT seller_name, seller_user_id, starting_price_cents, ends_at FROM auctions WHERE id = $1 FOR UPDATE', [id]);
+      const decision = await db.transaction(async (tx) => {
+        const [auction] = await tx.select({
+          sellerName: auctions.sellerName,
+          sellerUserId: auctions.sellerUserId,
+          startingPriceCents: auctions.startingPriceCents,
+          endsAt: auctions.endsAt,
+        })
+          .from(auctions)
+          .where(eq(auctions.id, id))
+          .limit(1)
+          .for('update');
+        if (!auction) return { kind: 'rejected', status: 404, body: { error: 'Auction not found.' } } as const;
 
-      if (!auctionResult.rowCount) {
-        await client.query('ROLLBACK');
-        return reply.code(404).send({ error: 'Auction not found.' });
-      }
+        const [bidder] = await tx.select({ displayName: users.displayName })
+          .from(users)
+          .where(eq(users.id, bid.bidderId))
+          .limit(1);
+        if (!bidder) {
+          return { kind: 'rejected', status: 400, body: { error: 'Choose one of the available demo users.' } } as const;
+        }
+        if (auction.sellerUserId === bid.bidderId || (!auction.sellerUserId
+          && auction.sellerName.toLocaleLowerCase() === bidder.displayName.toLocaleLowerCase())) {
+          return { kind: 'rejected', status: 409, body: { error: 'You cannot bid on your own auction.' } } as const;
+        }
+        if (auction.endsAt <= new Date()) {
+          return {
+            kind: 'rejected',
+            status: 409,
+            body: {
+              code: 'AUCTION_CLOSED',
+              error: 'This auction has ended and is no longer accepting bids.',
+            },
+          } as const;
+        }
 
-      const auction = auctionResult.rows[0]!;
-      const bidderResult = await client.query<{ display_name: string }>('SELECT display_name FROM users WHERE id = $1', [bid.bidderId]);
-      if (!bidderResult.rowCount) {
-        await client.query('ROLLBACK');
-        return reply.code(400).send({ error: 'Choose one of the available demo users.' });
-      }
-      const bidderName = bidderResult.rows[0]!.display_name;
-      if (auction.seller_user_id === bid.bidderId || (!auction.seller_user_id && auction.seller_name.toLocaleLowerCase() === bidderName.toLocaleLowerCase())) {
-        await client.query('ROLLBACK');
-        return reply.code(409).send({ error: 'You cannot bid on your own auction.' });
-      }
-      const closeCheck = await client.query<{ is_ended: boolean }>(
-        'SELECT $1::timestamptz <= clock_timestamp() AS is_ended',
-        [auction.ends_at],
-      );
-      if (closeCheck.rows[0]!.is_ended) {
-        await client.query('ROLLBACK');
-        return reply.code(409).send({
-          code: 'AUCTION_CLOSED',
-          error: 'This auction has ended and is no longer accepting bids.',
+        const [current] = await tx.select({ currentCents: max(bids.amountCents), bidCount: count() })
+          .from(bids)
+          .where(eq(bids.auctionId, id));
+        const currentCents = current?.currentCents ?? auction.startingPriceCents;
+        const currentBidCount = current?.bidCount ?? 0;
+        if (bid.expectedCurrentBidCents !== currentCents || bid.expectedBidCount !== currentBidCount) {
+          return {
+            kind: 'rejected',
+            status: 409,
+            body: { code: 'STALE_BID', error: 'Your bid was based on an older auction state.' },
+          } as const;
+        }
+
+        const minimumCents = currentCents + (currentBidCount > 0 ? 100 : 0);
+        if (amountCents < minimumCents) {
+          const minimum = (minimumCents / 100).toFixed(2);
+          return { kind: 'rejected', status: 409, body: { error: `Your bid must be at least $${minimum}.` } } as const;
+        }
+
+        await tx.insert(bids).values({
+          auctionId: id,
+          bidderUserId: bid.bidderId,
+          bidderName: bidder.displayName,
+          amountCents,
         });
+        const updated = await loadAuction(tx, id);
+        if (!updated) throw new Error('Auction disappeared after a bid was inserted.');
+        const bidHistory = await loadBidHistory(tx, id);
+        return { kind: 'accepted', auctionSnapshot: serializeAuction(updated, bidHistory) } as const;
+      });
+
+      if (decision.kind === 'rejected') {
+        return reply.code(decision.status).send(decision.body);
       }
 
-      const currentResult = await client.query<{ amount_cents: number | null; bid_count: number }>(
-        `SELECT (SELECT amount_cents FROM bids WHERE auction_id = $1 ORDER BY amount_cents DESC, id DESC LIMIT 1)::integer AS amount_cents,
-                (SELECT count(*)::integer FROM bids WHERE auction_id = $1) AS bid_count`,
-        [id],
-      );
-      const currentCents = currentResult.rows[0]?.amount_cents ?? auction.starting_price_cents;
-      const currentBidCount = currentResult.rows[0]?.bid_count ?? 0;
-      if (bid.expectedCurrentBidCents !== currentCents || bid.expectedBidCount !== currentBidCount) {
-        await client.query('ROLLBACK');
-        return reply.code(409).send({
-          code: 'STALE_BID',
-          error: 'Your bid was based on an older auction state.',
-        });
-      }
-
-      const minimumCents = currentCents + (currentBidCount > 0 ? 100 : 0);
-      if (amountCents < minimumCents) {
-        await client.query('ROLLBACK');
-        const minimum = (minimumCents / 100).toFixed(2);
-        return reply.code(409).send({ error: `Your bid must be at least $${minimum}.` });
-      }
-
-      await client.query(
-        'INSERT INTO bids (auction_id, bidder_user_id, bidder_name, amount_cents) VALUES ($1, $2, $3, $4)',
-        [id, bid.bidderId, bidderName, amountCents],
-      );
-      const updated = await loadAuction(client, id);
-      const bidHistory = await loadBidHistory(client, id);
-      await client.query('COMMIT');
-      const auctionSnapshot = serializeAuction(updated!, bidHistory);
+      const auctionSnapshot = decision.auctionSnapshot;
       void eventPublisher.publish({ eventId: randomUUID(), type: 'auction.updated', auction: auctionSnapshot })
         .catch((error: unknown) => request.log.warn({ err: error, auctionId: id }, 'accepted bid update could not be published'));
       return reply.code(201).send({ auction: auctionSnapshot });
     } catch (error) {
-      await client.query('ROLLBACK').catch(() => undefined);
       request.log.error({ err: error }, 'bid placement failed');
       return reply.code(503).send({ error: 'Could not place your bid. Please try again.' });
-    } finally {
-      client.release();
     }
   });
 

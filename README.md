@@ -29,10 +29,9 @@ RabbitMQ worker, OpenTelemetry + Jaeger, Docker Compose (infra in Docker, apps o
 
 ## Data access
 
-The recommendation is to keep parameterized PostgreSQL queries and explicit SQL migrations.
-Replacing them with an ORM solely for injection safety would not address a gap in the current
-approach. See the [data access decision](docs/adr/0001-parameterized-sql.md) for the evidence and
-guardrails.
+Parts 1–5 use parameterized PostgreSQL queries; Part 6 uses Drizzle ORM for runtime database
+access across its API and workers. See the [Part 1–5 SQL decision](docs/adr/0001-parameterized-sql.md)
+and the [Part 6 Drizzle decision](docs/adr/0002-drizzle-for-part-6.md) for their scope and guardrails.
 
 ## Running a part
 

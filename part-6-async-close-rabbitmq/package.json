@@ -13,7 +13,7 @@
     "dev": "cross-env API_PORT=3106 NOTIFICATION_PORT=3206 WEB_PORT=5106 DATABASE_URL=postgres://auction:auction@localhost:55436/auction_part_6 AMQP_URL=amqp://auction:auction@localhost:56727 CLOSE_POLL_INTERVAL_MS=1000 concurrently -k -n api,close,notifications,web \"npm run dev --workspace server\" \"npm run worker:close --workspace server\" \"npm run worker:notifications --workspace server\" \"npm run dev --workspace web\"",
     "test:bidding-war": "node scripts/bidding-war.mjs",
     "start": "npm run db:up && npm run migrate && npm run dev",
-    "test:auction-close": "cross-env DATABASE_URL=postgres://auction:auction@localhost:55436/auction_part_6 AMQP_URL=amqp://auction:auction@localhost:56727 AUCTION_CLOSE_BASE_URL=http://localhost:5106 node scripts/auction-close.mjs",
+    "test:auction-close": "node scripts/auction-close.mjs",
     "test": "cross-env DATABASE_URL=postgres://auction:auction@localhost:55436/auction_part_6 AMQP_URL=amqp://auction:auction@localhost:56727 npm run test --workspace server && npm run test --workspace web"
   },
   "devDependencies": {

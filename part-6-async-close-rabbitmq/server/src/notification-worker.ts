@@ -3,10 +3,12 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import amqp, { type Channel, type ChannelModel, type ConsumeMessage } from 'amqplib';
-import pg from 'pg';
+import { and, asc, eq, isNull } from 'drizzle-orm';
 import { Server as SocketIOServer, type Socket } from 'socket.io';
 import { z } from 'zod';
 
+import { createDatabase, type Database } from './db.js';
+import { auctionResultNotifications, users } from './schema.js';
 import {
   auctionEventsExchange,
   auctionEventSchema,
@@ -21,7 +23,6 @@ import {
   type AuctionDetailSnapshot,
 } from './app.js';
 
-const connectionString = process.env.DATABASE_URL ?? 'postgres://auction:auction@localhost:55436/auction_part_6';
 const amqpUrl = process.env.AMQP_URL ?? 'amqp://auction:auction@localhost:56727';
 const notificationPort = Number(process.env.NOTIFICATION_PORT ?? 3206);
 const notificationQueue = 'part6.notification-worker';
@@ -36,17 +37,6 @@ type ResultNotice = {
   slug: string;
   finalBidCents: number | null;
   winningBidderName: string | null;
-};
-
-type NotificationRow = {
-  id: number;
-  auction_id: number;
-  recipient_user_id: number;
-  notice_kind: 'seller' | 'winner';
-  title: string;
-  slug: string;
-  final_bid_cents: number | null;
-  winning_bidder_name: string | null;
 };
 
 type ClientToServerEvents = {
@@ -79,81 +69,86 @@ function auctionRoomName(auctionId: number) {
   return `auction:${auctionId}`;
 }
 
-function resultNotice(row: NotificationRow): ResultNotice {
+function resultNotice(row: typeof auctionResultNotifications.$inferSelect): ResultNotice {
   return {
     id: row.id,
-    auctionId: row.auction_id,
-    recipientUserId: row.recipient_user_id,
-    role: row.notice_kind,
+    auctionId: row.auctionId,
+    recipientUserId: row.recipientUserId,
+    role: row.noticeKind,
     title: row.title,
     slug: row.slug,
-    finalBidCents: row.final_bid_cents,
-    winningBidderName: row.winning_bidder_name,
+    finalBidCents: row.finalBidCents,
+    winningBidderName: row.winningBidderName,
   };
 }
 
-export async function persistAuctionResultNotices(pool: pg.Pool, event: AuctionClosedEvent): Promise<ResultNotice[]> {
+export async function persistAuctionResultNotices(db: Database, event: AuctionClosedEvent): Promise<ResultNotice[]> {
   const { outcome } = event;
   const recipients: Array<{ userId: number; kind: 'seller' | 'winner' }> = [];
   if (outcome.sellerUserId !== null) recipients.push({ userId: outcome.sellerUserId, kind: 'seller' });
   if (outcome.winningBidderUserId !== null) recipients.push({ userId: outcome.winningBidderUserId, kind: 'winner' });
 
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
+  return db.transaction(async (tx) => {
     for (const recipient of recipients) {
-      await client.query(
-        `INSERT INTO auction_result_notifications
-           (event_id, auction_id, recipient_user_id, notice_kind, title, slug, final_bid_cents, winning_bidder_name)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-         ON CONFLICT (auction_id, recipient_user_id, notice_kind) DO NOTHING`,
-        [event.eventId, outcome.auctionId, recipient.userId, recipient.kind, outcome.title, outcome.slug,
-          outcome.finalBidCents, outcome.winningBidderName],
-      );
+      await tx.insert(auctionResultNotifications).values({
+        eventId: event.eventId,
+        auctionId: outcome.auctionId,
+        recipientUserId: recipient.userId,
+        noticeKind: recipient.kind,
+        title: outcome.title,
+        slug: outcome.slug,
+        finalBidCents: outcome.finalBidCents,
+        winningBidderName: outcome.winningBidderName,
+      }).onConflictDoNothing({
+        target: [
+          auctionResultNotifications.auctionId,
+          auctionResultNotifications.recipientUserId,
+          auctionResultNotifications.noticeKind,
+        ],
+      });
     }
-    const stored = await client.query<NotificationRow>(
-      `SELECT id, auction_id, recipient_user_id, notice_kind, title, slug,
-              final_bid_cents, winning_bidder_name
-       FROM auction_result_notifications
-       WHERE event_id = $1
-       ORDER BY id`,
-      [event.eventId],
-    );
-    await client.query('COMMIT');
-    return stored.rows.map(resultNotice);
-  } catch (error) {
-    await client.query('ROLLBACK').catch(() => undefined);
-    throw error;
-  } finally {
-    client.release();
-  }
+    const stored = await tx.select()
+      .from(auctionResultNotifications)
+      .where(eq(auctionResultNotifications.eventId, event.eventId))
+      .orderBy(asc(auctionResultNotifications.id));
+    return stored.map(resultNotice);
+  });
 }
 
-export async function loadPendingAuctionResultNotices(pool: pg.Pool, userId: number): Promise<ResultNotice[]> {
-  const result = await pool.query<NotificationRow>(
-    `SELECT id, auction_id, recipient_user_id, notice_kind, title, slug,
-            final_bid_cents, winning_bidder_name
-     FROM auction_result_notifications
-     WHERE recipient_user_id = $1 AND dismissed_at IS NULL
-     ORDER BY created_at, id`,
-    [userId],
-  );
-  return result.rows.map(resultNotice);
+export async function loadPendingAuctionResultNotices(db: Database, userId: number): Promise<ResultNotice[]> {
+  const result = await db.select()
+    .from(auctionResultNotifications)
+    .where(and(
+      eq(auctionResultNotifications.recipientUserId, userId),
+      isNull(auctionResultNotifications.dismissedAt),
+    ))
+    .orderBy(asc(auctionResultNotifications.createdAt), asc(auctionResultNotifications.id));
+  return result.map(resultNotice);
 }
 
-export async function dismissAuctionResultNotice(pool: pg.Pool, userId: number, noticeId: number): Promise<boolean> {
-  const result = await pool.query<{ id: number }>(
-    `UPDATE auction_result_notifications
-     SET dismissed_at = COALESCE(dismissed_at, clock_timestamp())
-     WHERE id = $1 AND recipient_user_id = $2
-     RETURNING id`,
-    [noticeId, userId],
-  );
-  return result.rows.length > 0;
+export async function dismissAuctionResultNotice(db: Database, userId: number, noticeId: number): Promise<boolean> {
+  const updated = await db.update(auctionResultNotifications)
+    .set({ dismissedAt: new Date() })
+    .where(and(
+      eq(auctionResultNotifications.id, noticeId),
+      eq(auctionResultNotifications.recipientUserId, userId),
+      isNull(auctionResultNotifications.dismissedAt),
+    ))
+    .returning({ id: auctionResultNotifications.id });
+  if (updated.length > 0) return true;
+
+  const [existing] = await db.select({ id: auctionResultNotifications.id })
+    .from(auctionResultNotifications)
+    .where(and(
+      eq(auctionResultNotifications.id, noticeId),
+      eq(auctionResultNotifications.recipientUserId, userId),
+    ))
+    .limit(1);
+  return Boolean(existing);
 }
 
-async function emitAuctionClosed(pool: pg.Pool, io: NotificationIo, event: AuctionClosedEvent): Promise<void> {
-  const notices = await persistAuctionResultNotices(pool, event);
+async function emitAuctionClosed(db: Database, io: NotificationIo, event: AuctionClosedEvent): Promise<void> {
+  const notices = await persistAuctionResultNotices(db, event);
   for (const notice of notices) {
     io.to(userRoomName(notice.recipientUserId)).emit('notification.result', notice);
   }
@@ -163,12 +158,12 @@ function emitAuctionUpdated(io: NotificationIo, event: AuctionUpdatedEvent): voi
   io.to(auctionRoomName(event.auction.id)).emit('auction.updated', event.auction);
 }
 
-async function handleRabbitMessage(pool: pg.Pool, io: NotificationIo, channel: Channel, message: ConsumeMessage): Promise<void> {
+async function handleRabbitMessage(db: Database, io: NotificationIo, channel: Channel, message: ConsumeMessage): Promise<void> {
   let body: unknown;
   try {
     body = JSON.parse(message.content.toString('utf8')) as unknown;
     const event = auctionEventSchema.parse(body);
-    if (event.type === 'auction.closed') await emitAuctionClosed(pool, io, event);
+    if (event.type === 'auction.closed') await emitAuctionClosed(db, io, event);
     else emitAuctionUpdated(io, event);
     channel.ack(message);
   } catch (error) {
@@ -178,7 +173,7 @@ async function handleRabbitMessage(pool: pg.Pool, io: NotificationIo, channel: C
   }
 }
 
-function installSocketHandlers(pool: pg.Pool, io: NotificationIo): void {
+function installSocketHandlers(db: Database, io: NotificationIo): void {
   io.use(async (socket, next) => {
     const identity = socketIdentitySchema.safeParse(socket.handshake.auth);
     if (!identity.success) {
@@ -187,8 +182,11 @@ function installSocketHandlers(pool: pg.Pool, io: NotificationIo): void {
     }
 
     try {
-      const user = await pool.query<{ id: number }>('SELECT id FROM users WHERE id = $1', [identity.data.userId]);
-      if (!user.rowCount) {
+      const [user] = await db.select({ id: users.id })
+        .from(users)
+        .where(eq(users.id, identity.data.userId))
+        .limit(1);
+      if (!user) {
         next(new Error('Choose a valid demo user before connecting.'));
         return;
       }
@@ -203,13 +201,13 @@ function installSocketHandlers(pool: pg.Pool, io: NotificationIo): void {
   io.on('connection', (socket) => {
     void (async () => {
       await socket.join(userRoomName(socket.data.userId));
-      const pending = await loadPendingAuctionResultNotices(pool, socket.data.userId);
+      const pending = await loadPendingAuctionResultNotices(db, socket.data.userId);
       for (const notice of pending) socket.emit('notification.result', notice);
     })().catch((error: unknown) => {
       console.error(`Could not replay result notices for demo user ${socket.data.userId}:`, error);
     });
     socket.on('auction.subscribe', (payload) => {
-      void subscribeToAuction(pool, socket, payload);
+      void subscribeToAuction(db, socket, payload);
     });
     socket.on('auction.unsubscribe', (payload) => {
       const parsed = auctionRoomPayloadSchema.safeParse(payload);
@@ -224,7 +222,7 @@ function installSocketHandlers(pool: pg.Pool, io: NotificationIo): void {
         acknowledge({ ok: false, error: 'Choose a valid result notice.' });
         return;
       }
-      void dismissAuctionResultNotice(pool, socket.data.userId, parsed.data.id).then((dismissed) => {
+      void dismissAuctionResultNotice(db, socket.data.userId, parsed.data.id).then((dismissed) => {
         if (!dismissed) {
           acknowledge({ ok: false, error: 'Result notice not found for this demo user.' });
           return;
@@ -239,7 +237,7 @@ function installSocketHandlers(pool: pg.Pool, io: NotificationIo): void {
   });
 }
 
-async function subscribeToAuction(pool: pg.Pool, socket: NotificationSocket, payload: unknown): Promise<void> {
+async function subscribeToAuction(db: Database, socket: NotificationSocket, payload: unknown): Promise<void> {
   const parsed = auctionRoomPayloadSchema.safeParse(payload);
   if (!parsed.success) {
     socket.emit('auction.error', { error: 'Choose a valid auction to follow.' });
@@ -252,20 +250,20 @@ async function subscribeToAuction(pool: pg.Pool, socket: NotificationSocket, pay
   }
 
   try {
-    const existing = await loadAuction(pool, auctionId);
+    const existing = await loadAuction(db, auctionId);
     if (!existing) {
       socket.emit('auction.error', { error: 'Auction not found.' });
       return;
     }
     const room = auctionRoomName(auctionId);
     await socket.join(room);
-    const current = await loadAuction(pool, auctionId);
+    const current = await loadAuction(db, auctionId);
     if (!current) {
       await socket.leave(room);
       socket.emit('auction.error', { error: 'Auction not found.' });
       return;
     }
-    const bidHistory = await loadBidHistory(pool, auctionId);
+    const bidHistory = await loadBidHistory(db, auctionId);
     socket.emit('auction.snapshot', serializeAuction(current, bidHistory));
   } catch (error) {
     console.error(`Auction room subscription failed for ${auctionId}:`, error);
@@ -273,7 +271,7 @@ async function subscribeToAuction(pool: pg.Pool, socket: NotificationSocket, pay
   }
 }
 
-async function runRabbitConsumer(pool: pg.Pool, io: NotificationIo, signal: AbortSignal): Promise<void> {
+async function runRabbitConsumer(db: Database, io: NotificationIo, signal: AbortSignal): Promise<void> {
   while (!signal.aborted) {
     let connection: ChannelModel | undefined;
     let channel: Channel | undefined;
@@ -294,7 +292,7 @@ async function runRabbitConsumer(pool: pg.Pool, io: NotificationIo, signal: Abor
       await channel.bindQueue(notificationQueue, auctionEventsExchange, 'auction.#');
       await channel.prefetch(25);
       await channel.consume(notificationQueue, (message) => {
-        if (message) void handleRabbitMessage(pool, io, channel!, message);
+        if (message) void handleRabbitMessage(db, io, channel!, message);
       }, { noAck: false });
       console.log(`Notification worker consuming ${notificationQueue}.`);
 
@@ -314,7 +312,7 @@ async function runRabbitConsumer(pool: pg.Pool, io: NotificationIo, signal: Abor
 }
 
 async function main(): Promise<void> {
-  const pool = new pg.Pool({ connectionString, connectionTimeoutMillis: 1000 });
+  const { db, pool } = createDatabase();
   const httpServer = createServer((request, response) => {
     if (request.method === 'GET' && request.url === '/health') {
       response.writeHead(200, { 'content-type': 'application/json' });
@@ -325,12 +323,12 @@ async function main(): Promise<void> {
     response.end();
   });
   const io: NotificationIo = new SocketIOServer(httpServer, { path: '/socket.io' });
-  installSocketHandlers(pool, io);
+  installSocketHandlers(db, io);
 
   const abort = new AbortController();
   process.once('SIGINT', () => abort.abort());
   process.once('SIGTERM', () => abort.abort());
-  const consumer = runRabbitConsumer(pool, io, abort.signal);
+  const consumer = runRabbitConsumer(db, io, abort.signal);
   try {
     await new Promise<void>((resolve, reject) => {
       httpServer.once('error', reject);
