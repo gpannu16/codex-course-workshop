@@ -23,10 +23,11 @@ async function createBidAuction() {
       sellerId: 1,
       title: `Bid test item ${Date.now()}-${Math.random()}`,
       category: 'GPUs',
+      location: 'Austin, TX',
       condition: 'Used · Fully tested',
       description: 'A listing created for bid route verification.',
       startingPrice: 125.5,
-      durationDays: 3,
+      endsAt: new Date(Date.now() + 2 * 60 * 60_000).toISOString(),
     },
   });
   expect(response.statusCode).toBe(201);
@@ -63,17 +64,18 @@ describe('auction listings', () => {
         sellerId: 1,
         title: `Bench-tested accelerator ${suffix}`,
         category: 'GPUs',
+        location: 'Austin, TX',
         condition: 'Used · Fully tested',
         description: 'A tested accelerator with the original protective carrier.',
         startingPrice: 125.5,
-        durationDays: 3,
+        endsAt: new Date(Date.now() + 2 * 60 * 60_000).toISOString(),
       },
     });
 
     expect(create.statusCode).toBe(201);
     const created = create.json().auction;
     testAuctionIds.push(created.id);
-    expect(created).toMatchObject({ sellerName: 'Alex Morgan', sellerUserId: 1, startingPriceCents: 12550, durationDays: 3, bidCount: 0 });
+    expect(created).toMatchObject({ sellerName: 'Alex Morgan', sellerUserId: 1, location: 'Austin, TX', startingPriceCents: 12550, bidCount: 0 });
 
     const list = await app.inject({ method: 'GET', url: '/api/auctions' });
     expect(list.statusCode).toBe(200);
@@ -88,7 +90,25 @@ describe('auction listings', () => {
     const response = await app.inject({
       method: 'POST',
       url: '/api/auctions',
-      payload: { sellerId: 1, title: 'No', startingPrice: 12.345, durationDays: 2 },
+      payload: { sellerId: 1, title: 'No', startingPrice: 12.345, endsAt: new Date(Date.now() + 2 * 60 * 60_000).toISOString() },
+    });
+    expect(response.statusCode).toBe(400);
+  });
+
+  it('rejects a closing time less than 30 minutes away', async () => {
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/auctions',
+      payload: {
+        sellerId: 1,
+        title: 'Closing too soon',
+        category: 'GPUs',
+        location: 'Austin, TX',
+        condition: 'Used · Fully tested',
+        description: 'This closing time does not meet the minimum window.',
+        startingPrice: 100,
+        endsAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+      },
     });
     expect(response.statusCode).toBe(400);
   });

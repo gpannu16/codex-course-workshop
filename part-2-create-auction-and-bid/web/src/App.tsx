@@ -39,7 +39,7 @@ function HomePage() {
 function SearchPage({ query }: { query: string }) {
   const { items: posted, error } = useLiveAuctionItems();
   const normalized = query.toLowerCase();
-  const results = [...posted, ...catalog].filter((item) => `${item.title} ${item.category} ${item.kicker}`.toLowerCase().includes(normalized));
+  const results = [...posted, ...catalog].filter((item) => `${item.title} ${item.category} ${item.location} ${item.kicker}`.toLowerCase().includes(normalized));
   return <main className="search-page container"><div className="breadcrumbs"><a href="/">Home</a><span>/</span><span>Search</span></div><div className="search-heading"><div><p className="eyebrow">Catalog</p><h1>{query ? `Results for “${query}”` : 'All auctions'}</h1><p>{results.length} {results.length === 1 ? 'auction' : 'auctions'}</p></div><a className="hero-action" href="/sell">Post an auction <span>→</span></a></div>{error && <p className="form-error" role="status">{error}</p>}{results.length ? <div className="product-grid search-results">{results.map((item) => <ProductCard key={item.slug} item={item} />)}</div> : <div className="empty-state"><h2>No equipment found</h2><p>Try a broader term, like “GPU” or “memory.”</p><a href="/search">View all auctions</a></div>}</main>;
 }
 

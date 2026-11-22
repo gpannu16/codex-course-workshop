@@ -11,10 +11,14 @@ const createAuctionSchema = z.object({
   sellerId: z.number().int().positive(),
   title: z.string().trim().min(3).max(120),
   category: z.string().trim().min(1).max(40),
+  location: z.string().trim().min(1).max(120),
   condition: z.string().trim().min(1).max(80),
   description: z.string().trim().min(10).max(2000),
   startingPrice: priceSchema,
-  durationDays: z.union([z.literal(1), z.literal(3), z.literal(7)]),
+  endsAt: z.string().datetime({ offset: true }).refine(
+    (value) => Date.parse(value) >= Date.now() + 30 * 60 * 1000,
+    'Choose a closing time at least 30 minutes from now',
+  ),
 });
 
 const createBidSchema = z.object({
@@ -28,10 +32,10 @@ type AuctionRow = {
   seller_user_id: number | null;
   title: string;
   category: string;
+  location: string;
   condition: string;
   description: string;
   starting_price_cents: number;
-  duration_days: number;
   created_at: Date;
   ends_at: Date;
   current_bid_cents: number;
@@ -44,7 +48,7 @@ type AuctionRow = {
 const auctionSelect = `
   SELECT a.id, COALESCE(seller.display_name, a.seller_name) AS seller_name,
          a.seller_user_id, a.title, a.category, a.condition, a.description,
-         a.starting_price_cents, a.duration_days, a.created_at, a.ends_at,
+         a.location, a.starting_price_cents, a.created_at, a.ends_at,
          COALESCE(latest.amount_cents, a.starting_price_cents)::integer AS current_bid_cents,
          latest.bidder_name AS current_bidder,
          latest.bidder_user_id AS current_bidder_id,
@@ -67,10 +71,10 @@ function serializeAuction(row: AuctionRow) {
     sellerUserId: row.seller_user_id,
     title: row.title,
     category: row.category,
+    location: row.location,
     condition: row.condition,
     description: row.description,
     startingPriceCents: row.starting_price_cents,
-    durationDays: row.duration_days,
     createdAt: row.created_at.toISOString(),
     endsAt: row.ends_at.toISOString(),
     currentBidCents: row.current_bid_cents,
@@ -160,11 +164,11 @@ export function buildApp() {
       if (!owner.rowCount) return reply.code(400).send({ error: 'Choose one of the available demo users.' });
       const result = await pool.query<{ id: number }>(
         `INSERT INTO auctions
-          (seller_name, seller_user_id, title, category, condition, description, starting_price_cents, duration_days, ends_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now() + make_interval(days => $8))
+          (seller_name, seller_user_id, title, category, location, condition, description, starting_price_cents, ends_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::timestamptz)
          RETURNING id`,
-        [owner.rows[0]!.display_name, auction.sellerId, auction.title, auction.category, auction.condition,
-          auction.description, Math.round(auction.startingPrice * 100), auction.durationDays],
+        [owner.rows[0]!.display_name, auction.sellerId, auction.title, auction.category, auction.location,
+          auction.condition, auction.description, Math.round(auction.startingPrice * 100), auction.endsAt],
       );
       const created = await pool.query<AuctionRow>(`${auctionSelect} WHERE a.id = $1`, [result.rows[0]!.id]);
       return reply.code(201).send({ auction: serializeAuction(created.rows[0]!) });

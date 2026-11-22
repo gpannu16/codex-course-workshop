@@ -4,8 +4,9 @@
 
 - Copy the Part 1 foundation into this directory and keep the slice self-contained.
 - Keep the existing sample catalog and display new PostgreSQL-backed listings alongside it.
-- A listing includes seller display name, title, description, category, condition, starting
-  price, and a 1, 3, or 7 day duration. Photo uploads and authentication are out of scope.
+- A listing includes seller display name, title, description, category, condition, location,
+  starting price, and an explicit closing time at least 30 minutes ahead. Photo uploads and
+  authentication are out of scope.
 - Seller and bidder names are trimmed and limited to 1–40 characters.
 - Use USD with cent precision. Store prices as integer cents.
 - The starting price is the current price until a first bid. The first bid must meet or
@@ -18,19 +19,20 @@
 
 ## Approved vertical slices
 
-1. Post auctions to PostgreSQL and browse them beside sample catalog items, with a detail
-   page for each posted listing.
-2. Place bids from posted-auction detail pages, persist them, and show the updated bid and
+1. Establish the auction and demo-user foundation. Completed: sample catalog, seeded demo
+   users, random per-tab identity with a footer switcher, and auction browse/detail APIs.
+2. Post auctions to PostgreSQL and browse them beside sample catalog items, with a detail
+   page for each posted listing. The form collects title, category, description, condition,
+   location, starting price, and a specific closing time at least 30 minutes ahead. On
+   submit, the new listing opens; it survives refresh and appears in catalog and search.
+3. Place bids from posted-auction detail pages, persist them, and show the updated bid and
    count while enforcing the agreed bid rules. Completed: migration `002_bids.sql`, bid
    API, transactionally checked minimums and seller restriction, and a working detail-page
-   bid form.
-3. Show expired auctions as ended with final bid and bid count, with bidding disabled.
-   Completed: the API derives `isEnded` from PostgreSQL time; browse cards and detail pages
-   retain expired listings and show their final amount, bidder, and count; the detail view
-   switches when its end time arrives; and the bid API rejects ended auctions.
+   bid form. Ended auctions remain visible with final bid and bid count, and bidding is
+   disabled; the API derives `isEnded` from PostgreSQL time and rejects ended bids.
 
 Slices are completed one at a time. After each handoff, wait for confirmation before
-starting the next slice.
+starting the next slice. Simultaneous-bid protection remains deferred to Part 3.
 
 ## Follow-up API and demo-identity request
 

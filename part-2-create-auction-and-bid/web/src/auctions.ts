@@ -31,10 +31,11 @@ export async function createAuction(input: {
   sellerId: number;
   title: string;
   category: string;
+  location: string;
   condition: string;
   description: string;
   startingPrice: number;
-  durationDays: number;
+  endsAt: string;
 }): Promise<PostedAuction> {
   const response = await fetch('/api/auctions', {
     method: 'POST',

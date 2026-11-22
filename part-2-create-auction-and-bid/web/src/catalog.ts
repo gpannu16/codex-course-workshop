@@ -27,10 +27,10 @@ export type PostedAuction = {
   sellerName: string;
   title: string;
   category: string;
+  location: string;
   condition: string;
   description: string;
   startingPriceCents: number;
-  durationDays: number;
   createdAt: string;
   endsAt: string;
   currentBidCents: number;
@@ -83,10 +83,10 @@ export function toCatalogItem(auction: PostedAuction): AuctionItem {
     timeLeft,
     seller: auction.sellerName,
     sellerRating: 'New seller',
-    location: 'Seller location not provided',
+    location: auction.location,
     condition: auction.condition,
     description: auction.description,
-    specs: [['Starting price', formatCurrency(auction.startingPriceCents / 100)], ['Auction length', `${auction.durationDays} days`]],
+    specs: [['Starting price', formatCurrency(auction.startingPriceCents / 100)], ['Location', auction.location]],
     posted: true,
     ended,
   };
