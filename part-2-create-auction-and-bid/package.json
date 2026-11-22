@@ -1,0 +1,21 @@
+{
+  "name": "auction-house",
+  "private": true,
+  "workspaces": [
+    "server",
+    "web"
+  ],
+  "scripts": {
+    "db:up": "node ../scripts/workshop-db.js up auction_part_2",
+    "db:down": "node ../scripts/workshop-db.js drop auction_part_2",
+    "db:reset": "npm run db:down && npm run db:up && npm run migrate",
+    "migrate": "cross-env DATABASE_URL=postgres://auction:auction@localhost:55432/auction_part_2 npm run migrate --workspace server",
+    "dev": "cross-env API_PORT=3102 WEB_PORT=5102 DATABASE_URL=postgres://auction:auction@localhost:55432/auction_part_2 concurrently -k -n server,web \"npm run dev --workspace server\" \"npm run dev --workspace web\"",
+    "start": "npm run db:up && npm run migrate && npm run dev",
+    "test": "cross-env DATABASE_URL=postgres://auction:auction@localhost:55432/auction_part_2 npm run test --workspace server && npm run test --workspace web"
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.1",
+    "cross-env": "^10.1.0"
+  }
+}

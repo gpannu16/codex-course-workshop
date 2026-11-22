@@ -1,0 +1,44 @@
+# Part 2 — Create Auctions and Bids
+
+## Confirmed product decisions
+
+- Copy the Part 1 foundation into this directory and keep the slice self-contained.
+- Keep the existing sample catalog and display new PostgreSQL-backed listings alongside it.
+- A listing includes seller display name, title, description, category, condition, starting
+  price, and a 1, 3, or 7 day duration. Photo uploads and authentication are out of scope.
+- Seller and bidder names are trimmed and limited to 1–40 characters.
+- Use USD with cent precision. Store prices as integer cents.
+- The starting price is the current price until a first bid. The first bid must meet or
+  exceed it; later bids must be at least $1 higher. Sellers cannot bid on their own listing.
+- Ended listings remain visible with final bid and bid count, and bidding is disabled.
+- Use ten seeded demo identities with a footer switcher. There is no authentication; the
+  selected identity is used when creating listings and bids.
+- Expose demo identities at `GET /api/users`; auction browse remains `GET /api/auctions`,
+  and detail lookup uses `GET /api/auctions/:slug` with the existing `posted-<id>` slug.
+
+## Approved vertical slices
+
+1. Post auctions to PostgreSQL and browse them beside sample catalog items, with a detail
+   page for each posted listing.
+2. Place bids from posted-auction detail pages, persist them, and show the updated bid and
+   count while enforcing the agreed bid rules. Completed: migration `002_bids.sql`, bid
+   API, transactionally checked minimums and seller restriction, and a working detail-page
+   bid form.
+3. Show expired auctions as ended with final bid and bid count, with bidding disabled.
+   Completed: the API derives `isEnded` from PostgreSQL time; browse cards and detail pages
+   retain expired listings and show their final amount, bidder, and count; the detail view
+   switches when its end time arrives; and the bid API rejects ended auctions.
+
+Slices are completed one at a time. After each handoff, wait for confirmation before
+starting the next slice.
+
+## Follow-up API and demo-identity request
+
+After the three slices, the user requested `GET /api/users`, `GET /api/auctions`, and
+`GET /api/auctions/:slug`, plus ten seeded demo users and a footer switcher without real
+authentication. Completed with migration `003_demo_users.sql`, user-aware auction and bid
+records, and slug-based detail lookup.
+
+The user later changed the demo identity decision: randomly select an initial user for each
+new browser tab, persist that selection in tab-scoped session storage across navigation and
+reloads, retain the footer switcher, and show the active user's name in the top-right header.
