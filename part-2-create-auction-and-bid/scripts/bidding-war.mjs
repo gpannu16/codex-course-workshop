@@ -13,6 +13,7 @@ const browsers = [];
 let auctionId;
 let triggerName;
 let functionName;
+let succeeded = false;
 
 function log(message) {
   process.stdout.write(`[Bidding War] ${message}\n`);
@@ -176,14 +177,11 @@ async function main() {
   await Promise.all(bidderPages.map((page) => page.locator('#bid-history-title').scrollIntoViewIfNeeded()));
   log('Seller window shows ENDED; bidder windows show the completed bid history. Concurrency defect reproduced.');
 
-  if (holdMs > 0) {
-    log(`Holding the four headed Edge windows open for ${holdMs} ms (BIDDING_WAR_HOLD_MS).`);
-    await delay(holdMs);
-  }
 }
 
 try {
   await main();
+  succeeded = true;
 } catch (error) {
   log(`FAILED: ${error instanceof Error ? error.stack ?? error.message : String(error)}`);
   process.exitCode = 1;
@@ -193,6 +191,10 @@ try {
     await pool.query(`DROP FUNCTION IF EXISTS ${functionName ?? `bidding_war_delay_${auctionId}`}()`).catch(() => undefined);
     await pool.query('DELETE FROM auctions WHERE id = $1', [auctionId]).catch((error) => log(`Could not delete test auction ${auctionId}: ${error.message}`));
   }
-  await Promise.all(browsers.map((browser) => browser.close().catch(() => undefined)));
   await pool.end();
+  if (succeeded && holdMs > 0) {
+    log(`Cleanup complete. Holding the four headed Edge windows open for ${holdMs} ms (BIDDING_WAR_HOLD_MS).`);
+    await delay(holdMs);
+  }
+  await Promise.all(browsers.map((browser) => browser.close().catch(() => undefined)));
 }
