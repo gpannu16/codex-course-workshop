@@ -39,6 +39,14 @@ export type PostedAuction = {
   minimumBidCents: number;
   bidCount: number;
   isEnded: boolean;
+  bidHistory?: BidHistoryEntry[];
+};
+
+export type BidHistoryEntry = {
+  id: number;
+  bidderName: string;
+  amountCents: number;
+  createdAt: string;
 };
 
 export type DemoUser = { id: number; displayName: string };

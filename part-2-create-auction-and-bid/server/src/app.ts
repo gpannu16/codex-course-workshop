@@ -45,6 +45,13 @@ type AuctionRow = {
   is_ended: boolean;
 };
 
+type BidHistoryRow = {
+  id: number;
+  bidder_name: string;
+  amount_cents: number;
+  created_at: Date;
+};
+
 const auctionSelect = `
   SELECT a.id, COALESCE(seller.display_name, a.seller_name) AS seller_name,
          a.seller_user_id, a.title, a.category, a.condition, a.description,
@@ -63,7 +70,7 @@ const auctionSelect = `
     ORDER BY b.amount_cents DESC, b.id DESC LIMIT 1
   ) latest ON true`;
 
-function serializeAuction(row: AuctionRow) {
+function serializeAuction(row: AuctionRow, bidHistory?: BidHistoryRow[]) {
   return {
     id: row.id,
     slug: `posted-${row.id}`,
@@ -83,6 +90,14 @@ function serializeAuction(row: AuctionRow) {
     minimumBidCents: row.current_bid_cents + (row.bid_count > 0 ? 100 : 0),
     bidCount: row.bid_count,
     isEnded: row.is_ended,
+    ...(bidHistory ? {
+      bidHistory: bidHistory.map((bid) => ({
+        id: bid.id,
+        bidderName: bid.bidder_name,
+        amountCents: bid.amount_cents,
+        createdAt: bid.created_at.toISOString(),
+      })),
+    } : {}),
   };
 }
 
@@ -96,6 +111,19 @@ function auctionIdFromSlug(slug: string): number | null {
 async function loadAuction(client: PoolClient, id: number) {
   const result = await client.query<AuctionRow>(`${auctionSelect} WHERE a.id = $1`, [id]);
   return result.rows[0];
+}
+
+async function loadBidHistory(client: Pick<PoolClient, 'query'>, auctionId: number) {
+  const result = await client.query<BidHistoryRow>(
+    `SELECT b.id, COALESCE(u.display_name, b.bidder_name) AS bidder_name,
+            b.amount_cents, b.created_at
+     FROM bids b
+     LEFT JOIN users u ON u.id = b.bidder_user_id
+     WHERE b.auction_id = $1
+     ORDER BY b.created_at DESC, b.id DESC`,
+    [auctionId],
+  );
+  return result.rows;
 }
 
 export function buildApp() {
@@ -131,7 +159,7 @@ export function buildApp() {
   app.get('/api/auctions', async (request, reply) => {
     try {
       const result = await pool.query<AuctionRow>(`${auctionSelect} ORDER BY a.created_at DESC, a.id DESC`);
-      return { auctions: result.rows.map(serializeAuction) };
+      return { auctions: result.rows.map((row) => serializeAuction(row)) };
     } catch (error) {
       request.log.error({ err: error }, 'auction list failed');
       return reply.code(503).send({ error: 'Auctions are temporarily unavailable.' });
@@ -145,7 +173,8 @@ export function buildApp() {
     try {
       const result = await pool.query<AuctionRow>(`${auctionSelect} WHERE a.id = $1`, [id]);
       if (!result.rowCount) return reply.code(404).send({ error: 'Auction not found.' });
-      return { auction: serializeAuction(result.rows[0]!) };
+      const bidHistory = await loadBidHistory(pool, id);
+      return { auction: serializeAuction(result.rows[0]!, bidHistory) };
     } catch (error) {
       request.log.error({ err: error }, 'auction detail failed');
       return reply.code(503).send({ error: 'Auction is temporarily unavailable.' });
@@ -196,7 +225,7 @@ export function buildApp() {
         seller_user_id: number | null;
         starting_price_cents: number;
         ends_at: Date;
-      }>('SELECT seller_name, seller_user_id, starting_price_cents, ends_at FROM auctions WHERE id = $1 FOR UPDATE', [id]);
+      }>('SELECT seller_name, seller_user_id, starting_price_cents, ends_at FROM auctions WHERE id = $1', [id]);
 
       if (!auctionResult.rowCount) {
         await client.query('ROLLBACK');
@@ -237,7 +266,8 @@ export function buildApp() {
       );
       await client.query('COMMIT');
       const updated = await loadAuction(client, id);
-      return reply.code(201).send({ auction: serializeAuction(updated!) });
+      const bidHistory = await loadBidHistory(client, id);
+      return reply.code(201).send({ auction: serializeAuction(updated!, bidHistory) });
     } catch (error) {
       await client.query('ROLLBACK').catch(() => undefined);
       request.log.error({ err: error }, 'bid placement failed');

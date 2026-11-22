@@ -131,9 +131,21 @@ describe('auction bids', () => {
     });
     expect(second.statusCode).toBe(201);
     expect(second.json().auction).toMatchObject({ currentBidCents: 12650, currentBidder: 'Riley Chen', minimumBidCents: 12750, currentBidderId: 3, bidCount: 2 });
+    expect(second.json().auction.bidHistory).toEqual([
+      expect.objectContaining({ bidderName: 'Riley Chen', amountCents: 12650, createdAt: expect.any(String) }),
+      expect.objectContaining({ bidderName: 'Jordan Lee', amountCents: 12550, createdAt: expect.any(String) }),
+    ]);
 
     const detail = await app.inject({ method: 'GET', url: `/api/auctions/${auction.slug}` });
-    expect(detail.json().auction).toMatchObject({ currentBidCents: 12650, currentBidder: 'Riley Chen', bidCount: 2 });
+    expect(detail.json().auction).toMatchObject({
+      currentBidCents: 12650,
+      currentBidder: 'Riley Chen',
+      bidCount: 2,
+      bidHistory: [
+        expect.objectContaining({ bidderName: 'Riley Chen', amountCents: 12650 }),
+        expect.objectContaining({ bidderName: 'Jordan Lee', amountCents: 12550 }),
+      ],
+    });
   });
 
   it('rejects a seller bid and bids below the starting price or minimum increment', async () => {
@@ -183,7 +195,13 @@ describe('auction bids', () => {
 
     await testPool.query("UPDATE auctions SET ends_at = now() - interval '1 second' WHERE id = $1", [auction.id]);
     const detail = await app.inject({ method: 'GET', url: `/api/auctions/${auction.slug}` });
-    expect(detail.json().auction).toMatchObject({ isEnded: true, currentBidCents: 12550, currentBidder: 'Jordan Lee', bidCount: 1 });
+    expect(detail.json().auction).toMatchObject({
+      isEnded: true,
+      currentBidCents: 12550,
+      currentBidder: 'Jordan Lee',
+      bidCount: 1,
+      bidHistory: [expect.objectContaining({ bidderName: 'Jordan Lee', amountCents: 12550 })],
+    });
     const browse = await app.inject({ method: 'GET', url: '/api/auctions' });
     expect(browse.json().auctions).toContainEqual(expect.objectContaining({ id: auction.id, slug: auction.slug, isEnded: true, bidCount: 1 }));
 

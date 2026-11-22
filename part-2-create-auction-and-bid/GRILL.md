@@ -25,11 +25,13 @@
    page for each posted listing. The form collects title, category, description, condition,
    location, starting price, and a specific closing time at least 30 minutes ahead. On
    submit, the new listing opens; it survives refresh and appears in catalog and search.
-3. Place bids from posted-auction detail pages, persist them, and show the updated bid and
-   count while enforcing the agreed bid rules. Completed: migration `002_bids.sql`, bid
-   API, transactionally checked minimums and seller restriction, and a working detail-page
-   bid form. Ended auctions remain visible with final bid and bid count, and bidding is
-   disabled; the API derives `isEnded` from PostgreSQL time and rejects ended bids.
+3. Place bids from posted-auction detail pages, persist them, show bid history and updated
+   totals, and enforce the agreed bid rules. Completed: the detail API and page show each bid
+   amount, bidder, and time, newest first; accepted bids refresh the totals and history.
+   Sellers cannot bid on their own listings; the first bid must meet the starting price and
+   each later bid must be at least $1 higher. Ended auctions remain visible with their final
+   bid, count, and history, and further bids are rejected. Simultaneous-bid protection
+   (serializing concurrent submissions) remains deferred to Part 3.
 
 Slices are completed one at a time. After each handoff, wait for confirmation before
 starting the next slice. Simultaneous-bid protection remains deferred to Part 3.

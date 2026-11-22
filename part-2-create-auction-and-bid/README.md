@@ -14,9 +14,11 @@ Each browser tab starts with a randomly selected demo user. That identity stays 
 tab across navigation and reloads; use the footer switcher to change it. No sign-in is
 required. The active user's name appears in the top-right header. Choose
 **Post an auction** to create a listing. New listings are stored in PostgreSQL and appear
-alongside the sample catalog. Open a posted listing to submit a bid; the first bid must
-meet the starting price and each later bid must be at least $1 higher. Expired listings
-remain in the catalog with an **Ended** status, final bid, and bid count.
+alongside the sample catalog. Open a posted listing to submit a bid and review its bid
+history. Sellers cannot bid on their own listings; the first bid must meet the starting
+price and each later bid must be at least $1 higher. Expired listings remain in the catalog
+with an **Ended** status, final bid, and bid history. Protection against simultaneous bids
+is deferred to Part 3.
 
 Read routes: `GET /api/users`, `GET /api/auctions`, and
 `GET /api/auctions/:slug` (for example, `/api/auctions/posted-1`).
