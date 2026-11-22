@@ -1,7 +1,10 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import pg from 'pg';
+import { count, eq, inArray } from 'drizzle-orm';
+
 import type { AuctionEvent } from './auction-events.js';
 import { buildApp } from './app.js';
+import { createDatabase } from './db.js';
+import { auctions, bids } from './schema.js';
 
 const publishedEvents: AuctionEvent[] = [];
 let publisherUnavailable = false;
@@ -14,9 +17,7 @@ const app = buildApp({
     async close() {},
   },
 });
-const testPool = new pg.Pool({
-  connectionString: process.env.DATABASE_URL ?? 'postgres://auction:auction@localhost:55436/auction_part_6',
-});
+const { db: testDb, pool: testPool } = createDatabase();
 const testAuctionIds: number[] = [];
 
 beforeAll(async () => {
@@ -26,7 +27,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await app.close();
   if (testAuctionIds.length) {
-    await testPool.query('DELETE FROM auctions WHERE id = ANY($1::integer[])', [testAuctionIds]);
+    await testDb.delete(auctions).where(inArray(auctions.id, testAuctionIds));
   }
   await testPool.end();
 });
@@ -152,10 +153,10 @@ describe('auction event publication', () => {
         bidHistory: [expect.objectContaining({ bidderName: 'Jordan Lee', amountCents: 12550 })],
       },
     });
-    const committedBidCount = await testPool.query<{ count: number }>(
-      'SELECT count(*)::integer AS count FROM bids WHERE auction_id = $1', [auction.id],
-    );
-    expect(committedBidCount.rows[0]!.count).toBe(1);
+    const [committedBidCount] = await testDb.select({ count: count() })
+      .from(bids)
+      .where(eq(bids.auctionId, auction.id));
+    expect(committedBidCount!.count).toBe(1);
   });
 
   it('keeps an accepted bid when RabbitMQ publishing fails', async () => {
@@ -168,10 +169,10 @@ describe('auction event publication', () => {
         payload: { bidderId: 2, bidAmount: 125.5, expectedCurrentBidCents: 12550, expectedBidCount: 0 },
       });
       expect(response.statusCode).toBe(201);
-      const committed = await testPool.query<{ count: number }>(
-        'SELECT count(*)::integer AS count FROM bids WHERE auction_id = $1', [auction.id],
-      );
-      expect(committed.rows[0]!.count).toBe(1);
+      const [committed] = await testDb.select({ count: count() })
+        .from(bids)
+        .where(eq(bids.auctionId, auction.id));
+      expect(committed!.count).toBe(1);
     } finally {
       publisherUnavailable = false;
     }
@@ -228,13 +229,13 @@ describe('auction bids', () => {
       expect(response.json()).not.toHaveProperty('minimumBidCents');
     }
 
-    const bids = await testPool.query<{ amount_cents: number; bidder_user_id: number }>(
-      'SELECT amount_cents, bidder_user_id FROM bids WHERE auction_id = $1', [auction.id],
-    );
-    expect(bids.rows).toHaveLength(1);
-    expect(bids.rows[0]!.amount_cents).toBe(12550);
+    const acceptedBids = await testDb.select({ amountCents: bids.amountCents, bidderUserId: bids.bidderUserId })
+      .from(bids)
+      .where(eq(bids.auctionId, auction.id));
+    expect(acceptedBids).toHaveLength(1);
+    expect(acceptedBids[0]!.amountCents).toBe(12550);
     const detail = await app.inject({ method: 'GET', url: `/api/auctions/${auction.slug}` });
-    expect(detail.json().auction).toMatchObject({ bidCount: 1, currentBidCents: 12550, currentBidderId: bids.rows[0]!.bidder_user_id });
+    expect(detail.json().auction).toMatchObject({ bidCount: 1, currentBidCents: 12550, currentBidderId: acceptedBids[0]!.bidderUserId });
   });
 
   it('rejects a seller bid and bids below the starting price or minimum increment', async () => {
@@ -282,7 +283,9 @@ describe('auction bids', () => {
     });
     expect(finalBid.statusCode).toBe(201);
 
-    await testPool.query("UPDATE auctions SET ends_at = now() - interval '1 second' WHERE id = $1", [auction.id]);
+    await testDb.update(auctions)
+      .set({ endsAt: new Date(Date.now() - 1_000) })
+      .where(eq(auctions.id, auction.id));
     const detail = await app.inject({ method: 'GET', url: `/api/auctions/${auction.slug}` });
     expect(detail.json().auction).toMatchObject({
       isEnded: true,

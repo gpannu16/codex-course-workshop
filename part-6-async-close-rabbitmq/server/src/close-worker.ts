@@ -2,8 +2,11 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import pg, { type Pool, type PoolClient } from 'pg';
+import { and, asc, count, desc, eq, isNull, lte, or, notExists } from 'drizzle-orm';
+import { alias } from 'drizzle-orm/pg-core';
 
+import { createDatabase, type Database, type DatabaseSession } from './db.js';
+import { auctionClosures, auctions, bids, outboxEvents, users } from './schema.js';
 import {
   auctionClosedEventSchema,
   auctionEventSchema,
@@ -11,22 +14,21 @@ import {
   type AuctionEventPublisher,
 } from './auction-events.js';
 
-const connectionString = process.env.DATABASE_URL ?? 'postgres://auction:auction@localhost:55436/auction_part_6';
 const pollIntervalMs = positiveInteger(process.env.CLOSE_POLL_INTERVAL_MS, 1000);
 const batchSize = positiveInteger(process.env.CLOSE_BATCH_SIZE, 50);
 
-type DueAuctionRow = { id: number };
-type AuctionOutcomeRow = {
+type AuctionOutcome = {
   id: number;
-  seller_name: string;
-  seller_user_id: number | null;
+  sellerName: string;
+  sellerUserId: number | null;
   title: string;
-  winning_bidder_user_id: number | null;
-  winning_bidder_name: string | null;
-  final_bid_cents: number | null;
-  bid_count: number;
-  closed_at: Date;
+  winningBidderUserId: number | null;
+  winningBidderName: string | null;
+  finalBidCents: number | null;
+  bidCount: number;
+  closedAt: Date;
 };
+
 type OutboxRow = { id: string; payload: unknown; attempts: number };
 
 function positiveInteger(value: string | undefined, fallback: number): number {
@@ -34,131 +36,136 @@ function positiveInteger(value: string | undefined, fallback: number): number {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
-export async function processExpiredAuctions(pool: Pool, limit = batchSize): Promise<number> {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    const due = await client.query<DueAuctionRow>(
-      `SELECT a.id
-       FROM auctions a
-       WHERE a.ends_at <= clock_timestamp()
-         AND NOT EXISTS (SELECT 1 FROM auction_closures c WHERE c.auction_id = a.id)
-       ORDER BY a.ends_at, a.id
-       FOR UPDATE OF a SKIP LOCKED
-       LIMIT $1`,
-      [limit],
-    );
+export async function processExpiredAuctions(database: Database, limit = batchSize): Promise<number> {
+  return database.transaction(async (tx) => {
+    const due = await tx.select({ id: auctions.id })
+      .from(auctions)
+      .where(and(
+        lte(auctions.endsAt, new Date()),
+        notExists(tx.select({ id: auctionClosures.auctionId })
+          .from(auctionClosures)
+          .where(eq(auctionClosures.auctionId, auctions.id))),
+      ))
+      .orderBy(asc(auctions.endsAt), asc(auctions.id))
+      .limit(limit)
+      .for('update', { of: auctions, skipLocked: true });
 
-    for (const { id: auctionId } of due.rows) {
-      const details = await loadOutcomeForUpdate(client, auctionId);
-      const eventId = randomUUID();
+    for (const { id: auctionId } of due) {
+      const details = await loadOutcomeForUpdate(tx, auctionId);
       const event = auctionClosedEventSchema.parse({
-        eventId,
+        eventId: randomUUID(),
         type: 'auction.closed',
         outcome: {
           auctionId: details.id,
           slug: `posted-${details.id}`,
           title: details.title,
-          sellerUserId: details.seller_user_id,
-          sellerName: details.seller_name,
-          closedAt: details.closed_at.toISOString(),
-          finalBidCents: details.final_bid_cents,
-          winningBidderUserId: details.winning_bidder_user_id,
-          winningBidderName: details.winning_bidder_name,
-          bidCount: details.bid_count,
+          sellerUserId: details.sellerUserId,
+          sellerName: details.sellerName,
+          closedAt: details.closedAt.toISOString(),
+          finalBidCents: details.finalBidCents,
+          winningBidderUserId: details.winningBidderUserId,
+          winningBidderName: details.winningBidderName,
+          bidCount: details.bidCount,
         },
       });
 
-      await client.query(
-        `INSERT INTO auction_closures
-           (auction_id, closed_at, final_bid_cents, winning_bidder_user_id, winning_bidder_name, bid_count)
-         VALUES ($1, $2, $3, $4, $5, $6)`,
-        [details.id, details.closed_at, details.final_bid_cents, details.winning_bidder_user_id,
-          details.winning_bidder_name, details.bid_count],
-      );
-      await client.query(
-        `INSERT INTO outbox_events (id, event_type, aggregate_id, payload)
-         VALUES ($1, $2, $3, $4::jsonb)`,
-        [event.eventId, event.type, event.outcome.auctionId, JSON.stringify(event)],
-      );
+      await tx.insert(auctionClosures).values({
+        auctionId: details.id,
+        closedAt: details.closedAt,
+        finalBidCents: details.finalBidCents,
+        winningBidderUserId: details.winningBidderUserId,
+        winningBidderName: details.winningBidderName,
+        bidCount: details.bidCount,
+      });
+      await tx.insert(outboxEvents).values({
+        id: event.eventId,
+        eventType: event.type,
+        aggregateId: event.outcome.auctionId,
+        payload: event,
+      });
     }
 
-    await client.query('COMMIT');
-    return due.rowCount ?? 0;
-  } catch (error) {
-    await client.query('ROLLBACK').catch(() => undefined);
-    throw error;
-  } finally {
-    client.release();
-  }
+    return due.length;
+  });
 }
 
-async function loadOutcomeForUpdate(client: PoolClient, auctionId: number): Promise<AuctionOutcomeRow> {
-  const result = await client.query<AuctionOutcomeRow>(
-    `SELECT a.id, COALESCE(seller.display_name, a.seller_name) AS seller_name,
-            a.seller_user_id, a.title,
-            latest.bidder_user_id AS winning_bidder_user_id,
-            latest.bidder_name AS winning_bidder_name,
-            latest.amount_cents AS final_bid_cents,
-            (SELECT count(*)::integer FROM bids b WHERE b.auction_id = a.id) AS bid_count,
-            clock_timestamp() AS closed_at
-     FROM auctions a
-     LEFT JOIN users seller ON seller.id = a.seller_user_id
-     LEFT JOIN LATERAL (
-       SELECT b.bidder_user_id, COALESCE(u.display_name, b.bidder_name) AS bidder_name, b.amount_cents
-       FROM bids b
-       LEFT JOIN users u ON u.id = b.bidder_user_id
-       WHERE b.auction_id = a.id
-       ORDER BY b.amount_cents DESC, b.id DESC
-       LIMIT 1
-     ) latest ON true
-     WHERE a.id = $1`,
-    [auctionId],
-  );
-  const outcome = result.rows[0];
-  if (!outcome) throw new Error(`Auction ${auctionId} disappeared while being finalized.`);
-  return outcome;
+async function loadOutcomeForUpdate(database: DatabaseSession, auctionId: number): Promise<AuctionOutcome> {
+  const seller = alias(users, 'seller');
+  const [auction] = await database.select({
+    id: auctions.id,
+    sellerName: auctions.sellerName,
+    sellerDisplayName: seller.displayName,
+    sellerUserId: auctions.sellerUserId,
+    title: auctions.title,
+  })
+    .from(auctions)
+    .leftJoin(seller, eq(seller.id, auctions.sellerUserId))
+    .where(eq(auctions.id, auctionId))
+    .limit(1);
+  if (!auction) throw new Error(`Auction ${auctionId} disappeared while being finalized.`);
+
+  const bidder = alias(users, 'winning_bidder');
+  const [winningBid] = await database.select({
+    bidderUserId: bids.bidderUserId,
+    bidderName: bids.bidderName,
+    bidderDisplayName: bidder.displayName,
+    amountCents: bids.amountCents,
+  })
+    .from(bids)
+    .leftJoin(bidder, eq(bidder.id, bids.bidderUserId))
+    .where(eq(bids.auctionId, auctionId))
+    .orderBy(desc(bids.amountCents), desc(bids.id))
+    .limit(1);
+  const [bidTotal] = await database.select({ bidCount: count() })
+    .from(bids)
+    .where(eq(bids.auctionId, auctionId));
+
+  return {
+    id: auction.id,
+    sellerName: auction.sellerDisplayName ?? auction.sellerName,
+    sellerUserId: auction.sellerUserId,
+    title: auction.title,
+    winningBidderUserId: winningBid?.bidderUserId ?? null,
+    winningBidderName: winningBid ? winningBid.bidderDisplayName ?? winningBid.bidderName : null,
+    finalBidCents: winningBid?.amountCents ?? null,
+    bidCount: bidTotal?.bidCount ?? 0,
+    closedAt: new Date(),
+  };
 }
 
-async function claimOutboxBatch(pool: Pool, limit: number): Promise<OutboxRow[]> {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    const result = await client.query<OutboxRow>(
-      `WITH due AS (
-         SELECT id
-         FROM outbox_events
-         WHERE published_at IS NULL
-           AND available_at <= clock_timestamp()
-           AND (claimed_until IS NULL OR claimed_until <= clock_timestamp())
-         ORDER BY created_at, id
-         FOR UPDATE SKIP LOCKED
-         LIMIT $1
-       )
-       UPDATE outbox_events event
-       SET claimed_until = clock_timestamp() + interval '30 seconds',
-           attempts = event.attempts + 1
-       FROM due
-       WHERE event.id = due.id
-       RETURNING event.id, event.payload, event.attempts`,
-      [limit],
-    );
-    await client.query('COMMIT');
-    return result.rows;
-  } catch (error) {
-    await client.query('ROLLBACK').catch(() => undefined);
-    throw error;
-  } finally {
-    client.release();
-  }
+async function claimOutboxBatch(database: Database, limit: number): Promise<OutboxRow[]> {
+  return database.transaction(async (tx) => {
+    const now = new Date();
+    const due = await tx.select({ id: outboxEvents.id, payload: outboxEvents.payload, attempts: outboxEvents.attempts })
+      .from(outboxEvents)
+      .where(and(
+        isNull(outboxEvents.publishedAt),
+        lte(outboxEvents.availableAt, now),
+        or(isNull(outboxEvents.claimedUntil), lte(outboxEvents.claimedUntil, now)),
+      ))
+      .orderBy(asc(outboxEvents.createdAt), asc(outboxEvents.id))
+      .limit(limit)
+      .for('update', { skipLocked: true });
+
+    const claimedUntil = new Date(now.getTime() + 30_000);
+    const claimed: OutboxRow[] = [];
+    for (const row of due) {
+      const [updated] = await tx.update(outboxEvents)
+        .set({ claimedUntil, attempts: row.attempts + 1 })
+        .where(eq(outboxEvents.id, row.id))
+        .returning({ id: outboxEvents.id, payload: outboxEvents.payload, attempts: outboxEvents.attempts });
+      if (updated) claimed.push(updated);
+    }
+    return claimed;
+  });
 }
 
 export async function publishPendingOutbox(
-  pool: Pool,
+  database: Database,
   publisher: AuctionEventPublisher,
   limit = batchSize,
 ): Promise<number> {
-  const rows = await claimOutboxBatch(pool, limit);
+  const rows = await claimOutboxBatch(database, limit);
   let publishedCount = 0;
 
   for (const row of rows) {
@@ -168,23 +175,19 @@ export async function publishPendingOutbox(
         throw new Error(`Outbox event ${row.id} has an invalid event identity or type.`);
       }
       await publisher.publish(event);
-      await pool.query(
-        `UPDATE outbox_events
-         SET published_at = clock_timestamp(), claimed_until = NULL, last_error = NULL
-         WHERE id = $1 AND published_at IS NULL`,
-        [row.id],
-      );
+      await database.update(outboxEvents)
+        .set({ publishedAt: new Date(), claimedUntil: null, lastError: null })
+        .where(and(eq(outboxEvents.id, row.id), isNull(outboxEvents.publishedAt)));
       publishedCount += 1;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      await pool.query(
-        `UPDATE outbox_events
-         SET claimed_until = NULL,
-             available_at = clock_timestamp() + interval '2 seconds',
-             last_error = $2
-         WHERE id = $1 AND published_at IS NULL`,
-        [row.id, message.slice(0, 1000)],
-      );
+      await database.update(outboxEvents)
+        .set({
+          claimedUntil: null,
+          availableAt: new Date(Date.now() + 2_000),
+          lastError: message.slice(0, 1000),
+        })
+        .where(and(eq(outboxEvents.id, row.id), isNull(outboxEvents.publishedAt)));
       console.error(`Could not publish auction closure event ${row.id} (attempt ${row.attempts}): ${message}`);
     }
   }
@@ -193,7 +196,7 @@ export async function publishPendingOutbox(
 }
 
 async function main(): Promise<void> {
-  const pool = new pg.Pool({ connectionString, connectionTimeoutMillis: 1000 });
+  const { db, pool } = createDatabase();
   const publisher = new RabbitAuctionEventPublisher();
   let running = true;
   process.once('SIGINT', () => { running = false; });
@@ -203,8 +206,8 @@ async function main(): Promise<void> {
   try {
     while (running) {
       try {
-        const closedCount = await processExpiredAuctions(pool, batchSize);
-        const publishedCount = await publishPendingOutbox(pool, publisher, batchSize);
+        const closedCount = await processExpiredAuctions(db, batchSize);
+        const publishedCount = await publishPendingOutbox(db, publisher, batchSize);
         if (closedCount || publishedCount) {
           console.log(`Finalized ${closedCount} auction(s); published ${publishedCount} closure event(s).`);
         }

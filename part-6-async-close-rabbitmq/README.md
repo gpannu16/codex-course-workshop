@@ -11,6 +11,10 @@ npm start
 
 Open <http://localhost:5106>. Each browser session has a demo user selected in the footer. Use two separate browser sessions to follow an auction as the seller and winning bidder. Accepted bids continue to update open auction detail pages live.
 
+## Data access
+
+The API, auction close worker, notification worker, and TypeScript database tests use Drizzle ORM. The schema source is `server/src/schema.ts`; generate reviewed SQL migrations with `npm run generate --workspace server`, then apply them with `npm run migrate`. The old numbered SQL files under `server/migrations/` are kept as the pre-Drizzle history and are not replayed.
+
 Pending result notices replay when their selected demo user reconnects. Dismissing a notice saves that choice in PostgreSQL; it remains dismissed after reloads and is cleared from the user's other connected tabs. Dismissal is scoped to the validated demo user who received the notice.
 
 The Part 6 Compose stack is isolated from the other parts:

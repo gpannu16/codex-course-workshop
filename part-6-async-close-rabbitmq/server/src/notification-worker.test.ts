@@ -1,35 +1,38 @@
 import { randomUUID } from 'node:crypto';
-import pg from 'pg';
+import { eq, inArray } from 'drizzle-orm';
 import { afterAll, describe, expect, it } from 'vitest';
 
 import type { AuctionClosedEvent } from './auction-events.js';
+import { createDatabase } from './db.js';
+import { auctions, outboxEvents } from './schema.js';
 import {
   dismissAuctionResultNotice,
   loadPendingAuctionResultNotices,
   persistAuctionResultNotices,
 } from './notification-worker.js';
 
-const pool = new pg.Pool({
-  connectionString: process.env.DATABASE_URL ?? 'postgres://auction:auction@localhost:55436/auction_part_6',
-});
+const { db, pool } = createDatabase();
 const auctionIds: number[] = [];
 
 afterAll(async () => {
-  if (auctionIds.length) await pool.query('DELETE FROM auctions WHERE id = ANY($1::integer[])', [auctionIds]);
+  if (auctionIds.length) await db.delete(auctions).where(inArray(auctions.id, auctionIds));
   await pool.end();
 });
 
 async function createClosedEvent(finalBidCents: number | null): Promise<AuctionClosedEvent> {
   const title = `Notification ${Date.now()}-${Math.random()}`;
-  const auction = await pool.query<{ id: number }>(
-    `INSERT INTO auctions
-       (seller_name, seller_user_id, title, category, location, condition, description, starting_price_cents, ends_at)
-     VALUES ('Alex Morgan', 1, $1, 'GPUs', 'Test lab', 'Used · Fully tested',
-             'Notification worker test fixture.', 10000, clock_timestamp() - interval '1 second')
-     RETURNING id`,
-    [title],
-  );
-  const auctionId = auction.rows[0]!.id;
+  const [auction] = await db.insert(auctions).values({
+    sellerName: 'Alex Morgan',
+    sellerUserId: 1,
+    title,
+    category: 'GPUs',
+    location: 'Test lab',
+    condition: 'Used · Fully tested',
+    description: 'Notification worker test fixture.',
+    startingPriceCents: 10000,
+    endsAt: new Date(Date.now() - 1_000),
+  }).returning({ id: auctions.id });
+  const auctionId = auction!.id;
   auctionIds.push(auctionId);
   const eventId = randomUUID();
   const event: AuctionClosedEvent = {
@@ -48,11 +51,12 @@ async function createClosedEvent(finalBidCents: number | null): Promise<AuctionC
       bidCount: finalBidCents === null ? 0 : 1,
     },
   };
-  await pool.query(
-    `INSERT INTO outbox_events (id, event_type, aggregate_id, payload)
-     VALUES ($1, 'auction.closed', $2, $3::jsonb)`,
-    [eventId, auctionId, JSON.stringify(event)],
-  );
+  await db.insert(outboxEvents).values({
+    id: eventId,
+    eventType: 'auction.closed',
+    aggregateId: auctionId,
+    payload: event,
+  });
   return event;
 }
 
@@ -60,8 +64,8 @@ describe('auction result notices', () => {
   it('creates one seller and one winner notice and handles duplicate RabbitMQ delivery idempotently', async () => {
     const event = await createClosedEvent(15000);
 
-    const firstDelivery = await persistAuctionResultNotices(pool, event);
-    const repeatedDelivery = await persistAuctionResultNotices(pool, event);
+    const firstDelivery = await persistAuctionResultNotices(db, event);
+    const repeatedDelivery = await persistAuctionResultNotices(db, event);
 
     expect(firstDelivery).toHaveLength(2);
     expect(firstDelivery.map((notice) => notice.role).sort()).toEqual(['seller', 'winner']);
@@ -72,7 +76,7 @@ describe('auction result notices', () => {
   it('notifies only the seller when an auction closes without bids', async () => {
     const event = await createClosedEvent(null);
 
-    const notices = await persistAuctionResultNotices(pool, event);
+    const notices = await persistAuctionResultNotices(db, event);
 
     expect(notices).toHaveLength(1);
     expect(notices[0]).toMatchObject({ role: 'seller', recipientUserId: 1, finalBidCents: null });
@@ -80,16 +84,16 @@ describe('auction result notices', () => {
 
   it('replays pending notices and persists an idempotent dismissal for the recipient', async () => {
     const event = await createClosedEvent(15000);
-    const [sellerNotice, winnerNotice] = await persistAuctionResultNotices(pool, event);
+    const [sellerNotice, winnerNotice] = await persistAuctionResultNotices(db, event);
     expect(sellerNotice).toBeDefined();
     expect(winnerNotice).toBeDefined();
-    const pendingForSeller = await loadPendingAuctionResultNotices(pool, 1);
+    const pendingForSeller = await loadPendingAuctionResultNotices(db, 1);
     expect(pendingForSeller).toContainEqual(sellerNotice);
 
-    expect(await dismissAuctionResultNotice(pool, 3, sellerNotice!.id)).toBe(false);
-    expect(await dismissAuctionResultNotice(pool, 1, sellerNotice!.id)).toBe(true);
-    expect(await dismissAuctionResultNotice(pool, 1, sellerNotice!.id)).toBe(true);
-    expect(await loadPendingAuctionResultNotices(pool, 1)).not.toContainEqual(sellerNotice);
-    expect(await loadPendingAuctionResultNotices(pool, 2)).toContainEqual(winnerNotice);
+    expect(await dismissAuctionResultNotice(db, 3, sellerNotice!.id)).toBe(false);
+    expect(await dismissAuctionResultNotice(db, 1, sellerNotice!.id)).toBe(true);
+    expect(await dismissAuctionResultNotice(db, 1, sellerNotice!.id)).toBe(true);
+    expect(await loadPendingAuctionResultNotices(db, 1)).not.toContainEqual(sellerNotice);
+    expect(await loadPendingAuctionResultNotices(db, 2)).toContainEqual(winnerNotice);
   });
 });
