@@ -1,0 +1,27 @@
+{
+  "name": "auction-house-part-8",
+  "private": true,
+  "workspaces": [
+    "server",
+    "web"
+  ],
+  "scripts": {
+    "db:up": "node scripts/database.js up",
+    "db:down": "node scripts/database.js drop",
+    "db:reset": "npm run db:down && npm run db:up && npm run migrate",
+    "setup:stripe": "npm install --prefix stripe-service --no-save --package-lock=false",
+    "migrate": "cross-env DATABASE_URL=postgres://auction:auction@127.0.0.1:55432/auction_part_8 npm run migrate --workspace server",
+    "dev": "cross-env API_PORT=3108 NOTIFICATION_PORT=3208 WEB_PORT=5108 WEB_BASE_URL=http://localhost:5108 DATABASE_URL=postgres://auction:auction@127.0.0.1:55432/auction_part_8 AMQP_URL=amqp://auction:auction@127.0.0.1:5608 STRIPE_API_URL=http://127.0.0.1:7108 STRIPE_PUBLIC_URL=http://127.0.0.1:7108 AUCTION_WEBHOOK_URL=http://127.0.0.1:3108/api/webhooks/stripe STRIPE_WEBHOOK_SECRET=whsec_local_part_8 CLOSE_POLL_INTERVAL_MS=1000 OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4308/v1/traces OTEL_TRACES_SAMPLER=always_on concurrently -k -n api,close,notifications,web,stripe \"npm run dev --workspace server\" \"npm run worker:close --workspace server\" \"npm run worker:notifications --workspace server\" \"npm run dev --workspace web\" \"cross-env OTEL_SERVICE_NAME=auction-part-8-mock-stripe npm run dev --prefix stripe-service\"",
+    "start": "npm run db:up && npm run migrate && npm run dev",
+    "test:bidding-war": "cross-env DATABASE_URL=postgres://auction:auction@127.0.0.1:55432/auction_part_8 BIDDING_WAR_BASE_URL=http://localhost:5108 node scripts/bidding-war.mjs",
+    "test:auction-close": "cross-env DATABASE_URL=postgres://auction:auction@127.0.0.1:55432/auction_part_8 AMQP_URL=amqp://auction:auction@127.0.0.1:5608 AUCTION_CLOSE_BASE_URL=http://localhost:5108 node scripts/auction-close.mjs",
+    "test:checkout": "cross-env DATABASE_URL=postgres://auction:auction@127.0.0.1:55432/auction_part_8 WINNER_CHECKOUT_BASE_URL=http://localhost:5108 STRIPE_PUBLIC_URL=http://127.0.0.1:7108 JAEGER_QUERY_URL=http://127.0.0.1:16608 node scripts/winner-checkout.mjs",
+    "test:golden-trace": "npm run test:checkout",
+    "test": "cross-env DATABASE_URL=postgres://auction:auction@127.0.0.1:55432/auction_part_8 AMQP_URL=amqp://auction:auction@127.0.0.1:5608 npm run test --workspace server && npm run test --workspace web && npm run test --prefix stripe-service"
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.1",
+    "cross-env": "^10.1.0",
+    "playwright": "^1.65.1"
+  }
+}
