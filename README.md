@@ -7,6 +7,10 @@ and adds exactly one slice.
 **Stack:** TypeScript + ESM, React + Vite, Fastify, Zod, PostgreSQL, Redis + Socket.IO,
 RabbitMQ worker, OpenTelemetry + Jaeger, Docker Compose (infra in Docker, apps on host).
 
+## Homepage preview
+
+![Auction House homepage](docs/screenshots/homepage.png)
+
 ## The parts
 
 | Folder | Slice |
